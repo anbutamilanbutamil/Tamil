@@ -3,18 +3,21 @@ const express = require("express");
 const cors = require("cors");
 const app = express();
 app.use(cors());
+require("./auth")(app); // password lock (must stay above all routes)
+
 
 const KEY = process.env.TWELVE_DATA_KEY;
 const PORT = process.env.PORT || 3000;
 const cache = new Map();
+const ts = t => Math.floor(Date.parse(t.length === 10 ? t + "T00:00:00Z" : t.replace(" ", "T") + "Z") / 1000);
 
 // Higher timeframe used for bias
 const HTF = { "1min": "15min", "5min": "1h", "15min": "4h", "30min": "4h", "1h": "1day", "4h": "1day", "1day": "1week" };
 
-async function candles(symbol, interval, size = 300) {
+async function candles(symbol, interval, size = 300, ttl = 60000) {
   const k = symbol + "|" + interval;
   const c = cache.get(k);
-  if (c && Date.now() - c.t < 60000) return c.d; // 60s cache saves API credits
+  if (c && Date.now() - c.t < ttl) return c.d; // 60s cache saves API credits
   const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${interval}&outputsize=${size}&timezone=UTC&apikey=${KEY}`;
   const r = await fetch(url);
   const j = await r.json();
@@ -91,20 +94,20 @@ function analyze(cs, htfTrend) {
       if (s ? cs[k].c < ref.p : cs[k].c > ref.p) { br = k; break; }
     }
     if (br < 0) {
-      found.push({ dir, status: "watch", score: 15, note: `${dir.toUpperCase()}: liquidity sweep aachu (${f(sw.lvl)}), CHoCH-ku wait pannunga.` });
+      found.push({ dir, status: "watch", score: 15, sweepTime: ts(cs[sw.i].t), sweepLevel: f(sw.lvl), note: `${dir.toUpperCase()}: liquidity sweep aachu (${f(sw.lvl)}), CHoCH-ku wait pannunga.` });
       continue;
     }
 
     // 3) FVG and Order Block
     let fvg = null;
     for (let k = Math.max(sw.i - 1, 0); k <= n - 3; k++) {
-      if (s && cs[k].l > cs[k + 2].h) fvg = { lo: cs[k + 2].h, hi: cs[k].l };
-      if (!s && cs[k].h < cs[k + 2].l) fvg = { lo: cs[k].h, hi: cs[k + 2].l };
+      if (s && cs[k].l > cs[k + 2].h) fvg = { lo: cs[k + 2].h, hi: cs[k].l, t: ts(cs[k].t) };
+      if (!s && cs[k].h < cs[k + 2].l) fvg = { lo: cs[k].h, hi: cs[k + 2].l, t: ts(cs[k].t) };
     }
     let ob = null;
     for (let m = br; m >= Math.max(sw.i - 3, 0); m--) {
       const c = cs[m];
-      if (s ? c.c > c.o : c.c < c.o) { ob = { lo: c.l, hi: c.h }; break; }
+      if (s ? c.c > c.o : c.c < c.o) { ob = { lo: c.l, hi: c.h, t: ts(c.t) }; break; }
     }
     const zone = ob || fvg;
     if (!zone) continue;
@@ -126,7 +129,7 @@ function analyze(cs, htfTrend) {
       .map(x => ({ p: x.p, d: Math.abs(entry - x.p) })).sort((x, y) => x.d - y.d);
     const liq = cands.find(x => x.d >= 2 * risk);
 
-    // 6) Score (auto-detectable parts, max 70)
+    // 6) Score (auto-detectable parts, max 85)
     const win = cs.slice(-100);
     const eq = (Math.max(...win.map(c => c.h)) + Math.min(...win.map(c => c.l))) / 2;
     const srCount = H.concat(L).filter(x => Math.abs(x.p - entry) < 0.5 * a && x.i < n - 3).length;
@@ -140,15 +143,16 @@ function analyze(cs, htfTrend) {
       killzone: inKillzone() ? 5 : 0
     };
     const score = Object.values(parts).reduce((x, y) => x + y, 0);
-    const pct = Math.round(score / 70 * 100);
+    const pct = Math.round(score / 85 * 100);
 
     found.push({
       dir, status, score: pct, parts,
       grade: pct >= 80 ? "A+" : pct >= 65 ? "B" : "NO TRADE",
       entry: f(entry), sl: f(sl), slDistance: f(risk), tps,
       liquidityTarget: liq ? { price: f(liq.p), rr: +(liq.d / risk).toFixed(2) } : null,
-      orderBlock: ob && { lo: f(ob.lo), hi: f(ob.hi) },
-      fvg: fvg && { lo: f(fvg.lo), hi: f(fvg.hi) },
+      orderBlock: ob && { lo: f(ob.lo), hi: f(ob.hi), t: ob.t },
+      fvg: fvg && { lo: f(fvg.lo), hi: f(fvg.hi), t: fvg.t },
+      sweepTime: ts(cs[sw.i].t), chochTime: ts(cs[br].t),
       sweepLevel: f(sw.lvl),
       wideSL: risk > 3 * a
     });
@@ -165,13 +169,16 @@ app.get("/api/signal", async (req, res) => {
     if (!KEY) throw new Error("TWELVE_DATA_KEY set pannala");
     const symbol = req.query.symbol || "EUR/USD";
     const interval = HTF[req.query.interval] ? req.query.interval : "15min";
-    const [ltf, htf] = await Promise.all([candles(symbol, interval), candles(symbol, HTF[interval])]);
+    const [ltf, htf] = await Promise.all([candles(symbol, interval), candles(symbol, HTF[interval], 300, 300000)]);
     if (ltf.length < 100) throw new Error("Podhumana candles illa");
     const bias = trend(htf);
     const setup = analyze(ltf, bias);
+    const sg = swings(ltf, 3), nn = ltf.length;
+    const levels = { highs: sg.H.filter(x => x.i >= nn - 150).map(x => x.p), lows: sg.L.filter(x => x.i >= nn - 150).map(x => x.p) };
     res.json({
       symbol, interval, htfInterval: HTF[interval], htfBias: bias,
       price: ltf[ltf.length - 1].c, time: ltf[ltf.length - 1].t,
+      candles: ltf.slice(-150).map(c => ({ time: ts(c.t), open: c.o, high: c.h, low: c.l, close: c.c })), levels,
       setup: setup || null,
       message: setup ? undefined : "Ippo clear setup illa. Wait pannunga.",
       manualChecks: ["Footprint (absorption/delta)", "Liquidity heatmap", "News time check"],
@@ -183,4 +190,5 @@ app.get("/api/signal", async (req, res) => {
 });
 
 app.get("/", (_, res) => res.sendFile(require("path").join(__dirname, "index.html")));
+require("./chart")(app, candles, HTF); // live chart (/chart, /api/chart)
 app.listen(PORT, () => console.log("Server on " + PORT));
