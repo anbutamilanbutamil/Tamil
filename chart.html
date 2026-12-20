@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live SMC Chart</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f4f5f7;--card:#fff;--tx:#14171c;--mu:#667085;--bd:#e1e4ea;--ac:#0b6bcb;--gd:#0a8a4b;--rd:#d12f2f}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1116;--card:#171b22;--tx:#e8eaee;--mu:#8b93a1;--bd:#2a303a;--ac:#4a9eff;--gd:#2fd17c;--rd:#ff6b6b}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+main{max-width:720px;margin:0 auto;padding:10px}
+h1{font-size:18px;margin:2px 0 8px}
+.row{display:flex;gap:8px;margin-bottom:8px}
+select,button{padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);font-size:15px}
+select{flex:1;min-width:0}
+button.go{background:var(--ac);color:#fff;border:0;font-weight:700}
+button.rr{flex:1;font-weight:700}
+button.rr.on{background:var(--ac);color:#fff;border-color:var(--ac)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
+.chips label{display:flex;align-items:center;gap:4px;padding:5px 9px;border:1px solid var(--bd);border-radius:20px;background:var(--card);font-size:12px}
+canvas{width:100%;height:480px;display:block;background:var(--card);border:1px solid var(--bd);border-radius:10px}
+.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:12px;margin-top:10px}
+.tag{display:inline-block;padding:2px 9px;border-radius:20px;font-weight:700;font-size:12px;color:#fff}
+.g{background:var(--gd)}.r{background:var(--rd)}.y{background:#b7791f}
+table{width:100%;border-collapse:collapse}
+td{padding:6px 2px;border-bottom:1px solid var(--bd)}
+td.n{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.note{font-size:12px;color:var(--mu)}
+a{color:var(--ac)}
+</style>
+</head>
+<body>
+<main>
+<h1>Live SMC / ICT Chart</h1>
+<div class="row">
+<select id="sym"><option>EUR/USD</option><option>GBP/USD</option><option>USD/JPY</option><option>AUD/USD</option><option>XAU/USD</option></select>
+<select id="tf"><option value="1min">1m</option><option value="5min">5m</option><option value="15min" selected>15m</option><option value="1h">1H</option><option value="4h">4H</option></select>
+<button class="go" id="go">Load</button>
+</div>
+<div class="chips">
+<label><input type="checkbox" id="smc" checked>SMC/ICT</label>
+<label><input type="checkbox" id="tr" checked>Entry/SL/TP</label>
+<label><input type="checkbox" id="ms" checked>HH/HL/LH/LL</label>
+<label><input type="checkbox" id="sr" checked>S/R</label>
+<label><input type="checkbox" id="vw" checked>VWAP</label>
+<label><input type="checkbox" id="tl" checked>Trendline</label>
+<label><input type="checkbox" id="pa" checked>Price action</label>
+<label><input type="checkbox" id="hm" checked>LQ heatmap</label>
+<label><input type="checkbox" id="vp" checked>Volume profile</label>
+<label><input type="checkbox" id="ar">Auto refresh 60s</label>
+</div>
+<div class="row"><select id="min"><option value="90" selected>Min setup score 90%</option><option value="80">Min setup score 80% (A+)</option><option value="70">Min setup score 70%</option></select></div>
+<div id="msg" class="note"></div>
+<canvas id="cv"></canvas>
+<p class="note">Chart la tap pannina, Volume Profile antha candle la irundhu start aagum (fixed range).</p>
+<div class="card" id="info">Load click pannunga.</div>
+<div class="card note">
+<b>Gavanikka:</b> LQ heatmap = unswept swing high/low (stop liquidity) estimate, real order-book heatmap illa. Volume profile = price-time (TPO) based, forex ku real volume data illa. VWAP = typical price average, day start la irundhu. Score = confluence quality, win-rate illa. Education only, profit guarantee illa. <a href="/">Planner / lot size</a> · <a href="/logout">Logout</a>
+</div>
+</main>
+<script>
+(function(){
+var $=function(i){return document.getElementById(i)};
+var D=null,anchor=null,cv=$("cv"),ctx=cv.getContext("2d");
+function cssv(n){return getComputedStyle(document.documentElement).getPropertyValue(n).trim()}
+function on(id){return $(id).checked}
+function cur(){var s=D&&D.setup;return s&&(!s.entry||s.score>=+$("min").value)?s:null}
+function load(){
+ $("msg").textContent="Loading... (first time 30-50 sec aagalaam)";$("go").disabled=true;
+ fetch("/api/chart?symbol="+encodeURIComponent($("sym").value)+"&interval="+$("tf").value)
+ .then(function(r){return r.json()})
+ .then(function(d){
+  $("go").disabled=false;
+  if(d.error){$("msg").textContent="Error: "+d.error;return}
+  $("msg").textContent="";D=d;
+  if(d.setup&&d.setup.entry&&!d.setup.fx){var raw=Math.round(d.setup.score*0.7/5)*5;d.setup.score=Math.min(100,Math.round(raw/85*100));d.setup.grade=d.setup.score>=80?"A+":d.setup.score>=65?"B":"NO TRADE";d.setup.fx=1}
+  if(anchor===null||anchor>=d.candles.length)anchor=Math.max(0,d.candles.length-100);
+  draw();info();
+ })
+ .catch(function(){$("go").disabled=false;$("msg").textContent="Server connect aagala. Konjam neram kazhichu try pannunga."});
+}
+function draw(){
+ if(!D)return;
+ var dpr=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+ cv.width=W*dpr;cv.height=H*dpr;ctx.setTransform(dpr,0,0,dpr,0,0);
+ var C=D.candles,N=C.length,S=cur(),Lm=4,Rm=54,T=10,B=6,pw=W-Lm-Rm,ph=H-T-B,sw=pw/N,XR=W-Rm;
+ var col={bg:cssv("--card"),tx:cssv("--tx"),mu:cssv("--mu"),gd:cssv("--gd"),rd:cssv("--rd"),ac:cssv("--ac")};
+ ctx.fillStyle=col.bg;ctx.fillRect(0,0,W,H);
+ var TP=[];if(S&&S.entry)[2,3,5].forEach(function(r,k){var t=S.tps.filter(function(x){return x.rr===r})[0];if(t)TP.push({n:"TP"+(k+1),rr:r,price:t.price})});var tp=TP.length?TP[TP.length-1]:null;
+ var lo=1e9,hi=-1e9;
+ C.forEach(function(c){if(c.l<lo)lo=c.l;if(c.h>hi)hi=c.h});
+ if(tp&&on("tr"))[S.entry,S.sl,tp.price].forEach(function(v){if(v<lo)lo=v;if(v>hi)hi=v});
+ var pd=(hi-lo)*.04;lo-=pd;hi+=pd;
+ var dec=C[N-1].c>=100?2:C[N-1].c>=20?3:5;
+ function Y(p){return T+(hi-p)/(hi-lo)*ph}
+ function X(i){return Lm+i*sw+sw/2}
+ function box(i0,p0,p1,color,a){var x=Lm+Math.max(0,i0)*sw;ctx.globalAlpha=a;ctx.fillStyle=color;ctx.fillRect(x,Math.min(Y(p0),Y(p1)),XR-x,Math.abs(Y(p0)-Y(p1)));ctx.globalAlpha=1}
+ function line(p,color,dash,i0,w,a){var y=Y(p);if(y<T||y>T+ph)return;ctx.globalAlpha=a||1;ctx.strokeStyle=color;ctx.lineWidth=w||1;ctx.setLineDash(dash||[]);ctx.beginPath();ctx.moveTo(Lm+(i0||0)*sw,y);ctx.lineTo(XR,y);ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1}
+ function txt(s,x,y,color,al){ctx.fillStyle=color;ctx.font="10px system-ui,sans-serif";ctx.textAlign=al||"left";ctx.fillText(s,x,y)}
+
+ // ICT premium / discount
+ if(on("smc")&&D.range){box(0,D.range.hi,D.range.eq,col.rd,.07);box(0,D.range.eq,D.range.lo,col.gd,.07);line(D.range.eq,col.mu,[5,4],0,1,.8);txt("EQ 50%",Lm+3,Y(D.range.eq)-3,col.mu);txt("SELL area (premium)",Lm+3,Y(D.range.hi)+11,col.rd);txt("BUY area (discount)",Lm+3,Y(D.range.lo)-4,col.gd)}
+ // Liquidity heatmap (estimated)
+ if(on("hm"))D.liq.forEach(function(q){var y=Y(q.p);if(y<T||y>T+ph)return;var x=Lm+q.from*sw;ctx.globalAlpha=Math.min(.55,.14+.14*q.touches);ctx.fillStyle=q.type==="BSL"?"#ff7a2f":"#f2c94c";ctx.fillRect(x,y-4,XR-x,8);ctx.globalAlpha=1;txt(q.type+(q.touches>1?" x"+q.touches:""),Lm+3,y-5,col.mu)});
+ // Fixed range volume profile (TPO)
+ if(on("vp")){
+  var NB=36,bins=[],bh=(hi-lo)/NB,b,k;
+  for(b=0;b<NB;b++)bins.push(0);
+  for(k=anchor;k<N;k++){var c0=C[k],b0=Math.max(0,Math.floor((c0.l-lo)/bh)),b1=Math.min(NB-1,Math.floor((c0.h-lo)/bh)),m=b1-b0+1;for(b=b0;b<=b1;b++)bins[b]+=1/m}
+  var mx=Math.max.apply(null,bins)||1,tot=bins.reduce(function(s,v){return s+v},0),poc=bins.indexOf(Math.max.apply(null,bins)),maxw=pw*.22;
+  var vl=poc,vh=poc,acc=bins[poc];
+  while(acc<.7*tot&&(vl>0||vh<NB-1)){var dn=vl>0?bins[vl-1]:-1,up=vh<NB-1?bins[vh+1]:-1;if(up>=dn){vh++;acc+=bins[vh]}else{vl--;acc+=bins[vl]}}
+  for(b=0;b<NB;b++){var yt=Y(lo+(b+1)*bh),w=bins[b]/mx*maxw;ctx.globalAlpha=(b>=vl&&b<=vh)?.38:.18;ctx.fillStyle=col.ac;ctx.fillRect(XR-w,yt,w,Math.max(1,Y(lo+b*bh)-yt-1))}
+  ctx.globalAlpha=1;
+  line(lo+(poc+.5)*bh,"#e0a800",[4,3],anchor,1.2);txt("POC",Lm+anchor*sw+3,Y(lo+(poc+.5)*bh)-3,"#e0a800");
+  line(lo+(vh+1)*bh,col.mu,[2,3],anchor,1,.7);line(lo+vl*bh,col.mu,[2,3],anchor,1,.7);
+  txt("VAH",XR-maxw-4,Y(lo+(vh+1)*bh)+9,col.mu,"right");txt("VAL",XR-maxw-4,Y(lo+vl*bh)-2,col.mu,"right");
+  ctx.strokeStyle=col.mu;ctx.globalAlpha=.7;ctx.setLineDash([3,3]);ctx.beginPath();ctx.moveTo(Lm+anchor*sw,T);ctx.lineTo(Lm+anchor*sw,T+ph);ctx.stroke();ctx.setLineDash([]);ctx.globalAlpha=1;
+  txt("VP start",Lm+anchor*sw+3,T+10,col.mu);
+ }
+ // Support / Resistance
+ if(on("sr"))D.sr.forEach(function(q){var c=q.kind==="S"?col.gd:col.rd;line(q.p,c,[],0,1.2,.6);txt(q.kind+" x"+q.touches,XR-3,Y(q.p)-3,c,"right")});
+ // SMC boxes + trade zones
+ if(S&&on("smc")){
+  if(S.ob){box(S.obIdx,S.ob.hi,S.ob.lo,"#4a9eff",.22);txt("OB",Lm+Math.max(0,S.obIdx)*sw+2,Y(S.ob.hi)-2,"#4a9eff")}
+  if(S.fvg){box(S.fvgIdx,S.fvg.hi,S.fvg.lo,"#b46cff",.22);txt("FVG",Lm+Math.max(0,S.fvgIdx)*sw+2,Y(S.fvg.hi)-2,"#b46cff")}
+ }
+ if(tp&&on("tr")){var z=Math.max(0,S.chochIdx);box(z,S.entry,S.sl,col.rd,.16);box(z,S.entry,TP[0].price,col.gd,.17);if(TP[1])box(z,TP[0].price,TP[1].price,col.gd,.12);if(TP[2])box(z,TP[1].price,TP[2].price,col.gd,.07)}
+ // Candles
+ C.forEach(function(c,i){var up=c.c>=c.o,cl=up?col.gd:col.rd,x=X(i);ctx.strokeStyle=cl;ctx.fillStyle=cl;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(x,Y(c.h));ctx.lineTo(x,Y(c.l));ctx.stroke();ctx.fillRect(x-sw*.35,Y(Math.max(c.o,c.c)),sw*.7,Math.max(1,Math.abs(Y(c.o)-Y(c.c))))});
+ // VWAP
+ if(on("vw")&&D.vwap.length>1){ctx.strokeStyle="#b46cff";ctx.lineWidth=1.8;ctx.beginPath();D.vwap.forEach(function(v,k){var x=X(v.i),y=Y(v.v);k?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();txt("VWAP",X(D.vwap[0].i),Y(D.vwap[0].v)-4,"#b46cff")}
+ // Trend lines
+ if(on("tl"))D.trend.forEach(function(t){var m=(t.p2-t.p1)/(t.i2-t.i1),pe=t.p2+m*(N-1-t.i2);ctx.strokeStyle="#00bcd4";ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(X(t.i1),Y(t.p1));ctx.lineTo(X(N-1),Y(pe));ctx.stroke();txt(t.type==="up"?"Uptrend line":"Downtrend line",X(t.i1),Y(t.p1)+(t.type==="up"?12:-5),"#00bcd4")});
+ // Market structure
+ if(on("ms")&&D.structure.length){
+  ctx.strokeStyle=col.mu;ctx.globalAlpha=.7;ctx.lineWidth=1;ctx.beginPath();
+  D.structure.forEach(function(s,k){var x=X(s.i),y=Y(s.p);k?ctx.lineTo(x,y):ctx.moveTo(x,y)});ctx.stroke();ctx.globalAlpha=1;
+  D.structure.forEach(function(s){var good=s.label==="HH"||s.label==="HL";txt(s.label,X(s.i),s.k==="H"?Y(s.p)-5:Y(s.p)+12,good?col.gd:col.rd,"center")});
+ }
+ // Price action
+ if(on("pa"))D.pa.forEach(function(p){var bull=p.t.indexOf("bull")===0,c=C[p.i],x=X(p.i),y=bull?Y(c.l)+10:Y(c.h)-10;ctx.fillStyle=bull?col.gd:col.rd;ctx.beginPath();if(bull){ctx.moveTo(x,y-6);ctx.lineTo(x-4,y+1);ctx.lineTo(x+4,y+1)}else{ctx.moveTo(x,y+6);ctx.lineTo(x-4,y-1);ctx.lineTo(x+4,y-1)}ctx.fill();txt(p.t.indexOf("engulf")>0?"E":"P",x,bull?y+11:y-4,col.mu,"center")});
+ // Sweep + CHoCH
+ if(S&&on("smc")){
+  if(S.sweepIdx>=0&&S.sweepIdx<N){var sc=C[S.sweepIdx],sell=S.dir==="sell",xs=X(S.sweepIdx);ctx.strokeStyle="#ff9f1c";ctx.lineWidth=1.2;ctx.setLineDash([4,3]);ctx.beginPath();ctx.moveTo(X(Math.max(0,S.sweepIdx-25)),Y(S.sweepLevel));ctx.lineTo(xs,Y(S.sweepLevel));ctx.stroke();ctx.setLineDash([]);txt("SWEEP",xs,sell?Y(sc.h)-14:Y(sc.l)+22,"#ff9f1c","center")}
+  if(S.chochIdx>=0&&S.refIdx!==undefined){var xa=X(Math.max(0,S.refIdx)),xb=X(S.chochIdx),yy=Y(S.refLevel);ctx.strokeStyle=S.dir==="sell"?col.rd:col.gd;ctx.lineWidth=1.4;ctx.beginPath();ctx.moveTo(xa,yy);ctx.lineTo(xb,yy);ctx.stroke();txt("CHoCH",(xa+xb)/2,yy+(S.dir==="sell"?12:-5),ctx.strokeStyle,"center")}
+ }
+ // Entry / SL / TP1 / TP2 / TP3
+ if(tp&&on("tr")){
+  var z0=Math.max(0,S.chochIdx),sl_=S.dir==="sell";
+  line(S.entry,col.ac,[6,3],z0,1.6);line(S.sl,col.rd,[],z0,1.6);
+  TP.forEach(function(t){line(t.price,col.gd,[],z0,1.4)});
+  txt((sl_?"SELL":"BUY")+" ENTRY "+S.entry,XR-3,Y(S.entry)-3,col.ac,"right");
+  txt("SL "+S.sl,XR-3,Y(S.sl)+(sl_?-3:11),col.rd,"right");
+  TP.forEach(function(t){txt(t.n+" 1:"+t.rr+" "+t.price,XR-3,Y(t.price)+(sl_?11:-3),col.gd,"right")});
+ }
+ // Price axis + current price
+ ctx.fillStyle=col.bg;ctx.fillRect(XR,0,Rm,H);
+ for(var q=0;q<=5;q++){var pv=lo+(hi-lo)*q/5;txt(pv.toFixed(dec),W-2,Y(pv)+3,col.mu,"right")}
+ var cp=C[N-1].c;line(cp,col.tx,[2,2],0,1,.8);ctx.fillStyle=col.tx;ctx.fillRect(XR,Y(cp)-7,Rm,14);txt(cp.toFixed(dec),W-2,Y(cp)+3,col.bg,"right");
+}
+var ST={wait_retrace:"Price retrace aaga wait pannunga (limit entry)",in_zone:"Price entry zone kulla irukku",through_zone:"Price zone ah thaandiduchu, late entry",invalid:"Setup invalid (SL thaandiduchu)",watch:"Sweep mattum aachu, CHoCH-ku wait"};
+function dc(){var p=D.price;return p>=100?2:p>=20?3:5}
+function fm(v){return v.toFixed(dc())}
+function ck(ok,t){return "<div>"+(ok?"<span style='color:var(--gd)'>&#10003;</span> ":"<span style='color:var(--rd)'>&#10007;</span> ")+t+"</div>"}
+function info(){
+ var S=cur(),P=D.price,eq=D.range.eq,R=null,Sp=null;
+ D.sr.forEach(function(q){if(q.kind==="R"&&(R===null||q.p<R))R=q.p;if(q.kind==="S"&&(Sp===null||q.p>Sp))Sp=q.p});
+ var h="<b>"+D.symbol+"</b> "+P+" · HTF bias: <b>"+D.htfBias+"</b><br><span class='note'>"+D.time+" UTC</span>";
+ h+="<p style='margin:8px 0 4px'><b>Where to sell / buy</b></p><div class='note' style='line-height:1.7'>"+
+  "<span style='color:var(--rd)'>SELL area:</span> "+fm(eq)+" mela (premium)"+(R!==null?" · nearest resistance "+fm(R):"")+"<br>"+
+  "<span style='color:var(--gd)'>BUY area:</span> "+fm(eq)+" keezha (discount)"+(Sp!==null?" · nearest support "+fm(Sp):"")+"</div>";
+ if(!S){h+=(D.setup&&D.setup.entry)?"<p>Setup irukku, aana score "+D.setup.score+"% (neenga vachirukkura min "+$("min").value+"% kku keezha). Skip pannunga, wait pannunga.</p>":"<p>Ippo clear SMC setup illa. Sell na premium la, buy na discount la sweep + CHoCH vara wait pannunga.</p>"}
+ else{
+  var sell=S.dir==="sell",gc=S.grade==="A+"?"g":S.grade==="B"?"y":"r";
+  h+="<p><span class='tag "+(sell?"r":"g")+"'>"+S.dir.toUpperCase()+"</span> <span class='tag "+gc+"'>"+(S.grade||"WATCH")+" "+S.score+"%</span></p><p>"+(S.note||ST[S.status]||"")+"</p>";
+  if(S.entry){
+   var rows="<tr><td>"+(sell?"SELL":"BUY")+" entry (limit)</td><td class='n'>"+S.entry+"</td></tr><tr><td>Stop loss</td><td class='n' style='color:var(--rd)'>"+S.sl+"</td></tr>";
+   [2,3,5].forEach(function(r,k){var t=S.tps.filter(function(x){return x.rr===r})[0];if(t)rows+="<tr><td>TP"+(k+1)+" (1:"+r+")</td><td class='n' style='color:var(--gd)'>"+t.price+"</td></tr>"});
+   h+="<table>"+rows+"</table><p class='note'>Plan: TP1 la 50% close + SL breakeven ku. TP2 la 30%. TP3 la baaki 20%.</p>";
+   var last=D.structure.length?D.structure[D.structure.length-1].label:"",vw=D.vwap.length?D.vwap[D.vwap.length-1].v:null;
+   var liq=D.liq.some(function(q){return q.type===(sell?"SSL":"BSL")&&(sell?q.p<S.entry:q.p>S.entry)});
+   var c=[
+    [D.htfBias===(sell?"bear":"bull"),"HTF bias "+(sell?"bearish":"bullish")],
+    [true,"Liquidity sweep"],[true,"CHoCH (structure shift)"],
+    [!!(S.ob||S.fvg),"Order block / FVG entry"],
+    [sell?S.entry>eq:S.entry<eq,sell?"Premium zone la sell":"Discount zone la buy"],
+    [vw!==null&&(sell?P<vw:P>vw),"Price VWAP "+(sell?"keezha":"mela")],
+    [sell?(last==="LH"||last==="LL"):(last==="HH"||last==="HL"),"Structure "+(sell?"LH/LL":"HH/HL")],
+    [liq,"Target side la liquidity irukku"]
+   ];
+   var n=c.filter(function(x){return x[0]}).length;
+   h+="<p style='margin:8px 0 4px'><b>Confluence "+n+"/"+c.length+"</b></p><div class='note' style='line-height:1.7'>"+c.map(function(x){return ck(x[0],x[1])}).join("")+"</div>";
+  }
+ }
+ $("info").innerHTML=h;
+}
+$("go").addEventListener("click",load);
+$("min").addEventListener("change",function(){draw();if(D)info()});
+["sym","tf"].forEach(function(i){$(i).addEventListener("change",function(){anchor=null})});
+["smc","tr","ms","sr","vw","tl","pa","hm","vp"].forEach(function(i){$(i).addEventListener("change",draw)});
+cv.addEventListener("click",function(e){if(!D)return;var r=cv.getBoundingClientRect(),i=Math.floor((e.clientX-r.left-4)/((r.width-58)/D.candles.length));anchor=Math.max(0,Math.min(D.candles.length-2,i));draw()});
+window.addEventListener("resize",draw);
+setInterval(function(){if(on("ar"))load()},60000);
+})();
+</script>
+</body>
+</html>
