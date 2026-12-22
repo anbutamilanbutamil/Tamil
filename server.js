@@ -192,3 +192,4 @@ app.get("/api/signal", async (req, res) => {
 app.get("/", (_, res) => res.sendFile(require("path").join(__dirname, "index.html")));
 require("./chart")(app, candles, HTF); // live chart (/chart, /api/chart)
 app.listen(PORT, () => console.log("Server on " + PORT));
+require("./keytest")(app);
