@@ -74,7 +74,10 @@ module.exports = function (app, candles) {
       }
     }
     const upS = up.reduce((a, b) => a + b, 0), dnS = dn.reduce((a, b) => a + b, 0);
-    return { lo, hi, step, nb, up, dn, poc: lo + (poc + 0.5) * step, vah: lo + (vh + 1) * step, val: lo + vl * step, lvn, upS, dnS, bars: seg.length };
+    const stp = Math.max(1, Math.ceil(seg.length / 28)), path = [];
+    for (let i = 0; i < seg.length; i += stp) path.push(seg[i].c);
+    path.push(seg[seg.length - 1].c);
+    return { lo, hi, step, nb, up, dn, poc: lo + (poc + 0.5) * step, vah: lo + (vh + 1) * step, val: lo + vl * step, lvn, upS, dnS, bars: seg.length, path };
   }
   function liq(cs, price) {
     const { H, L } = swings(cs, 3), n = cs.length, bsl = [], ssl = [];
@@ -209,9 +212,34 @@ module.exports = function (app, candles) {
         bull: { key: keyN, keyP, accept: price < p15.val ? p15.val : p15.vah, target: price < p15.val ? p15.poc : (ab ? ab.mid : hiLocal) }
       };
 
+      const f2 = v => v.toFixed(dec);
+      // next expected move (scenario path)
+      let next;
+      if (plan.side !== "wait") {
+        const sellM = plan.side === "sell", z = plan.zone, e = plan.entry, rk = plan.risk;
+        const trig = sellM ? (ssl.length ? ssl[0].p : p15.swingLo) : (bsl.length ? bsl[0].p : p15.swingHi);
+        const sweepP = sellM ? z.hi + 0.25 * a15 : z.lo - 0.25 * a15;
+        const mssP = sellM ? Math.min(trig, z.lo - 0.8 * a15) : Math.max(trig, z.hi + 0.8 * a15);
+        const retP = sellM ? mssP + 0.45 * (z.lo - mssP) : mssP - 0.45 * (mssP - z.hi);
+        let d1 = plan.dols[0] ? plan.dols[0].p : (sellM ? e - rk * 3 : e + rk * 3);
+        d1 = sellM ? Math.min(d1, mssP - 0.5 * a15) : Math.max(d1, mssP + 0.5 * a15);
+        const d2 = plan.dols[1] && (sellM ? plan.dols[1].p < d1 : plan.dols[1].p > d1) ? plan.dols[1].p : (sellM ? d1 - 2 * rk : d1 + 2 * rk);
+        next = {
+          dir: plan.side, zone: [z.lo, z.hi], sl: plan.sl,
+          steps: [{ k: "cmp", t: "CMP", p: price }, { k: "sweep", t: sellM ? "BSL sweep" : "SSL sweep", p: sweepP }, { k: "mss", t: "MSS", p: mssP }, { k: "fvg", t: "FVG retest", p: retP }, { k: "dol1", t: "DOL 1", p: d1 }, { k: "dol2", t: "DOL 2", p: d2 }],
+          headline: (sellM ? "Bearish" : "Bullish") + " scenario: price " + f2(z.lo) + " - " + f2(z.hi) + " zone (" + (sellM ? "premium" : "discount") + ") nokki " + (plan.inZone ? "ippove irukku" : "pogum") + ", " + (sellM ? "BSL" : "SSL") + " sweep panni reject aagum. Apram MSS (" + f2(mssP) + (sellM ? " keezha" : " mela") + " close) + FVG retest confirm aana " + f2(d1) + " (DOL 1), then " + f2(d2) + " (DOL 2) nokki move aagum. Confirmation illama entry vendaam."
+        };
+      } else {
+        const upL = bsl[0] ? bsl[0].p : p15.swingHi, dnL = ssl[0] ? ssl[0].p : p15.swingLo;
+        next = {
+          dir: "range", zone: null, sl: null,
+          steps: [{ k: "cmp", t: "CMP", p: price }, { k: "sweep", t: "BSL sweep", p: upL }, { k: "mss", t: "SSL sweep", p: dnL }],
+          headline: "Clear HTF direction illa. Next move: nearest liquidity (BSL " + f2(upL) + " / SSL " + f2(dnL) + ") sweep aagum. Endha pakkam sweep aagi reject aagudho, antha opposite pakkam trade paarunga."
+        };
+      }
+
       // what happened (15M profile)
       const tot = p15.upS + p15.dnS || 1, upP = (p15.upS / tot) * 100;
-      const f2 = v => v.toFixed(dec);
       const what = [
         "Market POC (" + f2(p15.poc) + ") kitta athiga activity irundhadhu (accumulation area).",
         price < p15.val ? "Price 15M VAL (" + f2(p15.val) + ") keezha break aachu." : price > p15.vah ? "Price 15M VAH (" + f2(p15.vah) + ") mela irukku." : "Price 15M value area (" + f2(p15.val) + " - " + f2(p15.vah) + ") kulla irukku."
@@ -237,7 +265,7 @@ module.exports = function (app, candles) {
       res.json({
         symbol, price, dec, time: lastC.t.replace(" ", "T") + "Z", tfs, narrative, htf, p1, p15, what,
         pd: { h1: { hi: lg1.hi, lo: lg1.lo, eq: (lg1.hi + lg1.lo) / 2, pos: pos1 }, m15: { hi: lg15.hi, lo: lg15.lo, eq: (lg15.hi + lg15.lo) / 2, pos: pos15 } },
-        zones: { above, below, inside }, liq: { bsl, ssl }, plan, scen, checklist, conclusion
+        zones: { above, below, inside }, liq: { bsl, ssl }, plan, scen, next, checklist, conclusion
       });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -296,6 +324,7 @@ function prof(p,price,lvn){
  var s='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img"><title>Volume profile</title>',bh=ph/p.nb;
  for(i=0;i<p.nb;i++){var y=Y(p.lo+(i+1)*p.step),u=p.up[i]/mx*mw,d=p.dn[i]/mx*mw;s+='<rect x="'+xL+'" y="'+y.toFixed(1)+'" width="'+u.toFixed(1)+'" height="'+Math.max(1,bh-1).toFixed(1)+'" fill="#26c6da" opacity=".85"/><rect x="'+(xL+u).toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+d.toFixed(1)+'" height="'+Math.max(1,bh-1).toFixed(1)+'" fill="#f06292" opacity=".85"/>'}
  if(lvn&&p.lvn){var ly=Y(p.lvn.hi);s+='<rect x="'+xL+'" y="'+ly.toFixed(1)+'" width="'+(mw+6)+'" height="'+Math.max(4,Y(p.lvn.lo)-ly).toFixed(1)+'" fill="#e0a030" opacity=".3"/><text x="'+(xL+mw/2)+'" y="'+(ly+14).toFixed(1)+'" text-anchor="middle" font-size="12" fill="#e0a030">LVN region</text>'}
+ if(p.path&&p.path.length>1){var x0=xL+mw*0.35,x1=xR-6,pp=p.path.map(function(v,i){return (x0+i*(x1-x0)/(p.path.length-1)).toFixed(1)+","+Y(v).toFixed(1)}).join(" ");s+='<polyline points="'+pp+'" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>'}
  var L=labels([{p:p.swingHi,t:"Swing high",c:"#e6e9ee"},{p:p.vah,t:"VAH",c:"#2fd17c"},{p:p.poc,t:"POC",c:"#e0a030"},{p:p.val,t:"VAL",c:"#ff5d5d"},{p:price,t:"CMP",c:"#4a9eff"},{p:p.swingLo,t:"Swing low",c:"#e6e9ee"}],Y);
  L.forEach(function(l){s+='<line x1="'+xL+'" x2="'+(xR-4)+'" y1="'+l.y.toFixed(1)+'" y2="'+l.y.toFixed(1)+'" stroke="'+l.c+'" stroke-width="1.4"'+(l.t==="CMP"?' stroke-dasharray="4 3"':'')+'/><text x="'+xR+'" y="'+(l.ly+4).toFixed(1)+'" font-size="12" font-weight="700" fill="'+l.c+'">'+l.t+' '+f(l.p)+'</text>'});
  return s+'</svg>'}
@@ -316,10 +345,43 @@ function map(P){
  ls.forEach(function(o){s+='<line x1="8" x2="244" y1="'+o.y.toFixed(1)+'" y2="'+o.y.toFixed(1)+'" stroke="'+o.c+'" stroke-width="'+(o.b?2:1.2)+'"'+(o.b?'':' stroke-dasharray="5 3"')+'/><text x="250" y="'+(o.ly+4).toFixed(1)+'" font-size="12" fill="'+o.c+'" font-weight="700">'+o.t+' '+f(o.p)+'</text>'});
  return s+'</svg>'}
 function scen(c,pts,a,b,cl){return '<svg viewBox="0 0 170 120" width="100%"><polyline points="'+pts+'" fill="none" stroke="'+cl+'" stroke-width="2.5" stroke-dasharray="5 3" stroke-linejoin="round"/><text x="4" y="12" font-size="11" fill="'+cl+'">'+a+'</text><text x="4" y="116" font-size="11" fill="'+cl+'">'+b+'</text></svg>'}
+function nextChart(N){
+ var st=N.steps,col=N.dir==="sell"?"#ff5d5d":N.dir==="buy"?"#2fd17c":"#e0a030",W=360,H=340,L0=8,R0=232,k;
+ var all=st.map(function(x){return x.p});if(N.zone)all.push(N.zone[0],N.zone[1]);if(N.sl)all.push(N.sl);
+ var mx=Math.max.apply(null,all),mn=Math.min.apply(null,all),pd=(mx-mn)*.08||1;mx+=pd;mn-=pd;
+ function Y(v){return 14+(mx-v)/(mx-mn)*(H-34)}
+ function get(q){return st.filter(function(x){return x.k===q})[0]}
+ var s='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img"><title>Next expected move</title>';
+ for(k=0;k<=5;k++){var v=mn+(mx-mn)*k/5;s+='<line x1="'+L0+'" x2="'+R0+'" y1="'+Y(v).toFixed(1)+'" y2="'+Y(v).toFixed(1)+'" stroke="#232b38"/>'}
+ if(N.zone)s+='<rect x="'+L0+'" y="'+Y(N.zone[1]).toFixed(1)+'" width="'+(R0-L0)+'" height="'+Math.max(4,Y(N.zone[0])-Y(N.zone[1])).toFixed(1)+'" fill="'+col+'" opacity=".25"/><text x="'+(L0+4)+'" y="'+(Y(N.zone[1])-4).toFixed(1)+'" font-size="11" fill="'+col+'">Observation '+f(N.zone[0])+' - '+f(N.zone[1])+'</text>';
+ var fv=get("fvg"),d1=get("dol1"),d2=get("dol2");
+ if(fv)s+='<rect x="'+(L0+90)+'" y="'+(Y(fv.p)-7).toFixed(1)+'" width="'+(R0-L0-90)+'" height="14" fill="'+col+'" opacity=".2"/>';
+ if(d2)s+='<rect x="'+L0+'" y="'+(Y(d2.p)-8).toFixed(1)+'" width="'+(R0-L0)+'" height="16" fill="#2fd17c" opacity=".22"/>';
+ if(d1)s+='<line x1="'+L0+'" x2="'+R0+'" y1="'+Y(d1.p).toFixed(1)+'" y2="'+Y(d1.p).toFixed(1)+'" stroke="#2fd17c" stroke-dasharray="6 4"/>';
+ if(N.sl)s+='<line x1="'+L0+'" x2="'+R0+'" y1="'+Y(N.sl).toFixed(1)+'" y2="'+Y(N.sl).toFixed(1)+'" stroke="#ff5d5d" stroke-dasharray="2 3"/><text x="'+(R0-4)+'" y="'+(Y(N.sl)-3).toFixed(1)+'" text-anchor="end" font-size="11" fill="#ff5d5d">SL '+f(N.sl)+'</text>';
+ s+='<line x1="'+L0+'" x2="'+R0+'" y1="'+Y(D.price).toFixed(1)+'" y2="'+Y(D.price).toFixed(1)+'" stroke="#4a9eff" stroke-width="1.6" stroke-dasharray="5 3"/>';
+ var n=st.length,pts=st.map(function(x,i){return {x:L0+16+i*(R0-L0-32)/Math.max(1,n-1),y:Y(x.p)}});
+ s+='<polyline points="'+pts.map(function(q){return q.x.toFixed(1)+","+q.y.toFixed(1)}).join(" ")+'" fill="none" stroke="'+col+'" stroke-width="2.5" stroke-dasharray="6 4" stroke-linejoin="round"/>';
+ pts.forEach(function(q,i){s+='<circle cx="'+q.x.toFixed(1)+'" cy="'+q.y.toFixed(1)+'" r="5" fill="'+(st[i].k==="sweep"?"#f5b942":st[i].k==="cmp"?"#4a9eff":col)+'"/><text x="'+q.x.toFixed(1)+'" y="'+(q.y-9).toFixed(1)+'" text-anchor="middle" font-size="10" fill="#8a94a6">'+(i+1)+'</text>'});
+ var L=labels(st.map(function(x,i){return {p:x.p,t:(i+1)+". "+x.t,c:x.k==="cmp"?"#4a9eff":x.k==="sweep"?"#f5b942":(x.k==="dol1"||x.k==="dol2")?"#2fd17c":col}}),Y);
+ L.forEach(function(l){s+='<text x="'+(R0+8)+'" y="'+(l.ly+4).toFixed(1)+'" font-size="12" font-weight="700" fill="'+l.c+'">'+esc(l.t)+' '+f(l.p)+'</text>'});
+ return s+'</svg>'}
+function zonesChart(N){
+ var A=D.zones.above.slice(0,3).reverse(),B=D.zones.below.slice(0,2),bh=56,g=10,y=6,body='',ys={},cmpY;
+ A.forEach(function(z,i){var c=z.strength>=3?"#ff5d5d":"#e0a030";body+='<rect x="6" y="'+y+'" width="348" height="'+bh+'" rx="8" fill="'+c+'" opacity=".2"/><text x="20" y="'+(y+25)+'" font-size="19" font-weight="700" fill="'+c+'">'+f(z.lo)+' - '+f(z.hi)+'</text><text x="20" y="'+(y+45)+'" font-size="12" fill="#e6e9ee">'+esc(z.tags.join(" + "))+'</text>';ys["a"+i]=y+bh/2;y+=bh+g});
+ cmpY=y+8;body+='<line x1="6" x2="354" y1="'+cmpY+'" y2="'+cmpY+'" stroke="#4a9eff" stroke-dasharray="5 4" stroke-width="2"/><text x="354" y="'+(cmpY-5)+'" text-anchor="end" font-size="13" font-weight="700" fill="#4a9eff">CMP '+f(D.price)+'</text>';y=cmpY+22;
+ B.forEach(function(z,i){var c=z.strength>=3?"#2fd17c":"#e0a030";body+='<rect x="6" y="'+y+'" width="348" height="'+bh+'" rx="8" fill="'+c+'" opacity=".2"/><text x="20" y="'+(y+25)+'" font-size="19" font-weight="700" fill="'+c+'">'+f(z.lo)+' - '+f(z.hi)+'</text><text x="20" y="'+(y+45)+'" font-size="12" fill="#e6e9ee">'+esc(z.tags.join(" + "))+'</text>';ys["b"+i]=y+bh/2;y+=bh+g});
+ var pts=[[24,cmpY]],ta=A.length?ys["a"+(A.length-1)]:null,tb=B.length?ys.b0:null;
+ if(N.dir==="sell"){if(ta!==null)pts.push([150,ta]);if(tb!==null)pts.push([280,tb])}
+ else if(N.dir==="buy"){if(tb!==null)pts.push([150,tb]);if(ta!==null)pts.push([280,ta])}
+ if(pts.length>1)body+='<polyline points="'+pts.map(function(q){return q[0]+","+q[1]}).join(" ")+'" fill="none" stroke="#ffffff" stroke-width="2.5" stroke-linejoin="round" opacity=".9"/>'+pts.map(function(q){return '<circle cx="'+q[0]+'" cy="'+q[1]+'" r="4.5" fill="#ffffff"/>'}).join("");
+ return '<svg viewBox="0 0 360 '+(y+4)+'" width="100%" role="img"><title>Observation map</title>'+body+'</svg>'}
 function render(){
  var d=D,P=d.plan,h='',qi=qinfo(),ist=new Date().toLocaleString("en-GB",{timeZone:"Asia/Kolkata",day:"numeric",month:"long",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:true});
  dec=d.dec;$("ttl").textContent=d.symbol.replace("/","")+" Market Intelligence";
  h+='<div class="cd"><div class="mu sm">'+esc(d.symbol.replace("/",""))+' | '+ist+' IST</div><div class="big">'+f(d.price)+'</div><div>'+chip("HTF "+(d.htf==="mixed"?"mixed":d.htf==="bear"?"bearish":"bullish"),d.htf==="bear"?"r":d.htf==="bull"?"g":"y")+' '+(qi.kz?chip(qi.kz+" Kill Zone","g"):chip("No kill zone","n"))+' '+chip("Q"+qi.q,"b")+'</div></div>';
+ var N=d.next;
+ h+='<div class="cd"><h2>Next expected move</h2><p>'+chip(N.dir==="sell"?"BEARISH path":N.dir==="buy"?"BULLISH path":"RANGE",N.dir==="sell"?"r":N.dir==="buy"?"g":"y")+'</p><p>'+esc(N.headline)+'</p>'+nextChart(N)+'<p class="sm mu">Order: '+N.steps.map(function(x,i){return (i+1)+". "+x.t}).join(" > ")+'. Idhu scenario, guarantee illa.'+(N.sl?' SL level ('+f(N.sl)+') thaandina scenario invalid.':'')+'</p></div>';
  // trade plan
  h+='<div class="cd"><h2>Trade plan</h2>';
  if(P.side==="wait")h+='<p>'+chip("WAIT","y")+'</p><p>'+esc(P.note)+'</p>';
@@ -345,13 +407,11 @@ function render(){
  var qn=["Accumulation","Manipulation","Distribution","Continuation"];
  h+='<div class="cd"><h2>5. Quarterly theory and Kill Zone</h2><div class="mu sm">Current phase</div><p><b style="font-size:18px">Q'+qi.q+' - '+qi.nm+'</b> '+(qi.kz?chip("Active "+qi.kz+" kill zone","g"):chip("Outside kill zone","n"))+'</p><div class="qs">'+[1,2,3,4].map(function(i){return '<div class="'+(i===qi.q?"on":"")+'"><b>Q'+i+'</b><br>'+qn[i-1]+'</div>'}).join("")+'</div><div class="sm mu">New York time '+String(qi.h).padStart(2,"0")+':'+String(qi.m).padStart(2,"0")+' | True open = 00:00 NY. Kill zones (NY): London 02-05, New York 07-10, London close 10-12, Asia 20-24.</div></div>';
  // 6
- h+='<div class="cd"><h2>6. Confluence observation zones</h2>';
- d.zones.above.slice().reverse().forEach(function(z){h+='<div class="zb '+(z.strength>=3?"r":"y")+'"><b>'+f(z.lo)+' - '+f(z.hi)+'</b><span>'+esc(z.tags.join(" + "))+'</span></div>'});
- h+='<div class="cmp">CMP '+f(d.price)+'</div>';
- d.zones.below.forEach(function(z){h+='<div class="zb '+(z.strength>=3?"g":"y")+'"><b>'+f(z.lo)+' - '+f(z.hi)+'</b><span>'+esc(z.tags.join(" + "))+'</span></div>'});
- h+='<p class="sm mu">Red / amber = overhead zones, green = support zones. Strength = ethanai levels confluence aagudhu.</p></div>';
+ var ab=d.zones.above;
+ h+='<div class="cd"><h2>6. Confluence observation zones</h2>'+zonesChart(N)+'<div class="sm mu" style="text-align:center">Observation map, not to scale. White line = expected path.</div><div class="sm mu" style="margin-top:8px">Nearest overhead observation zone</div><div style="color:var(--r);font-size:24px;font-weight:700">'+(ab[0]?f(ab[0].lo)+" - "+f(ab[0].hi):"-")+'</div><div class="sm mu">Secondary observation zone</div><div style="font-size:22px;font-weight:700">'+(ab[1]?f(ab[1].lo)+" - "+f(ab[1].hi):"-")+'</div></div>';
  // 7
- h+='<div class="cd"><h2>7. Liquidity map and entry structure</h2>'+map(P)+'<table><tr><td>Zone</td><td class="n">'+(P.zone?f(P.zone.lo)+' - '+f(P.zone.hi):"-")+'</td></tr><tr><td>Confirmation</td><td class="n">'+(P.side==="wait"?"-":P.confirmed?"Confirmed":"Pending (MSS + FVG retest)")+'</td></tr><tr><td>Stop loss</td><td class="n">'+(P.sl?f(P.sl):"-")+'</td></tr><tr><td>Target (DOL)</td><td class="n">'+(P.dols&&P.dols.length?P.dols.map(function(x){return f(x.p)}).join(" / "):"-")+'</td></tr><tr><td>Status</td><td class="n">'+(P.status||"Waiting")+'</td></tr></table></div>';
+ var fvS=N.steps.filter(function(x){return x.k==="fvg"})[0],msS=N.steps.filter(function(x){return x.k==="mss"})[0];
+ h+='<div class="cd"><h2>7. Entry structure with CMP</h2><table><tr><td>Observation zone</td><td class="n">'+(P.zone?f(P.zone.lo)+' - '+f(P.zone.hi):"-")+'</td></tr><tr><td>MSS confirmation</td><td class="n">'+(P.side==="wait"?"-":P.confirmed?"Confirmed":"Pending ("+(P.side==="sell"?"close below ":"close above ")+f(msS.p)+")")+'</td></tr><tr><td>FVG retest</td><td class="n">'+(P.side==="wait"||!fvS?"-":"Pending near "+f(fvS.p))+'</td></tr><tr><td>Stop loss</td><td class="n">'+(P.sl?f(P.sl):"-")+'</td></tr><tr><td>Target (DOL)</td><td class="n">'+(P.dols&&P.dols.length?P.dols.map(function(x){return f(x.p)}).join(" / "):"-")+'</td></tr><tr><td>Status</td><td class="n">'+chip(P.side==="wait"?"Waiting":(P.status||"Waiting"),P.confirmed?"g":"y")+'</td></tr></table>'+map(P)+'</div>';
  // 8
  var S=d.scen,bz=S.bear.zone?f(S.bear.zone[0])+"-"+f(S.bear.zone[1]):"overhead zone";
  h+='<div class="cd"><h2>8. Two possible market scenarios</h2><div class="sc"><div class="c"><span class="chip r">Bearish scenario</span>'+scen(0,"8,100 55,45 80,62 105,28 130,78 160,108",bz,S.bear.dols[0]?"DOL "+f(S.bear.dols[0]):"DOL","#ff5d5d")+'<ul><li>Overhead zone la rejection</li><li>Bearish MSS: close below '+f(S.bear.trigger)+'</li><li>Possible DOL: '+(S.bear.dols.length?S.bear.dols.map(f).join(", then "):"-")+'</li></ul></div><div class="c"><span class="chip g">Bullish scenario</span>'+scen(0,"8,96 40,70 65,86 100,42 130,56 162,18",f(S.bull.target)+" target",S.bull.key+" "+f(S.bull.keyP),"#2fd17c")+'<ul><li>'+esc(S.bull.key)+' reclaim ('+f(S.bull.keyP)+')</li><li>Acceptance above '+f(S.bull.accept)+'</li><li>Rotation toward '+f(S.bull.target)+'</li></ul></div></div></div>';
