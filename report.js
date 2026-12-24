@@ -122,8 +122,14 @@ module.exports = function (app, candles) {
   app.get("/api/report", async (req, res) => {
     try {
       const symbol = req.query.symbol || "XAU/USD";
-      const spec = [["Daily", "1day", 60], ["4H", "4h", 120], ["1H", "1h", 150], ["15M", "15min", 120], ["5M", "5min", 100], ["1M", "1min", 100]];
-      const data = await Promise.all(spec.map(s => candles(symbol, s[1], 300, s[1] === "1min" || s[1] === "5min" ? 60000 : 300000).catch(() => null)));
+      const userPrice = parseFloat(req.query.price), look = [150, 300, 500].includes(+req.query.look) ? +req.query.look : 500;
+      const swHi = parseFloat(req.query.shi), swLo = parseFloat(req.query.slo);
+      const spec = [["Daily", "1day", 60], ["4H", "4h", 120], ["1H", "1h", look], ["15M", "15min", 120], ["5M", "5min", 100], ["1M", "1min", 100]];
+      let data = await Promise.all(spec.map(s => candles(symbol, s[1], s[1] === "1h" ? 500 : 300, s[1] === "1min" ? 20000 : s[1] === "5min" ? 60000 : 300000).catch(() => null)));
+      const rawArr = data[5] || data[4], feedPrice = rawArr ? rawArr[rawArr.length - 1].c : null;
+      let offset = 0;
+      if (feedPrice !== null && !isNaN(userPrice) && userPrice > 0) offset = userPrice - feedPrice;
+      if (offset) data = data.map(cs => (cs ? cs.map(c => ({ t: c.t, o: c.o + offset, h: c.h + offset, l: c.l + offset, c: c.c + offset })) : cs));
       const c1 = data[2], c15 = data[3], c5 = data[4];
       if (!c1 || !c15 || !c5 || c1.length < 40 || c15.length < 40 || c5.length < 40) throw new Error("Candle data podhaadhu (1H / 15M / 5M)");
       const lastC = (data[5] || c5)[(data[5] || c5).length - 1];
@@ -147,7 +153,19 @@ module.exports = function (app, candles) {
       const narrative = tfs.map(t => t.n + " " + lab[t.bias]).join(" > ") + ". " +
         (htf === "mixed" ? "Higher timeframe bias mixed. Clear direction illa, wait pannunga." : "Higher timeframe " + lab[htf] + " alignment irukku. Entry ku LTF confirmation (MSS + FVG) kandippa venum.");
 
-      const lg1 = leg(c1, 150), lg15 = leg(c15, 120);
+      const lg15 = leg(c15, 200);
+      let lg1 = leg(c1, look);
+      if (!isNaN(swHi) && !isNaN(swLo) && swHi > swLo) {
+        let iHm = 0, iLm = 0, dH = Infinity, dL = Infinity;
+        for (let i = Math.max(0, c1.length - 600); i < c1.length; i++) {
+          if (Math.abs(c1[i].h - swHi) <= dH) { dH = Math.abs(c1[i].h - swHi); iHm = i; }
+          if (Math.abs(c1[i].l - swLo) <= dL) { dL = Math.abs(c1[i].l - swLo); iLm = i; }
+        }
+        lg1 = { hi: swHi, lo: swLo, iH: iHm, iL: iLm, start: Math.min(iHm, iLm), dir: iHm < iLm ? "down" : "up" };
+      }
+      const t1h = tf("1H");
+      t1h.hi = lg1.hi; t1h.lo = lg1.lo; t1h.eq = (lg1.hi + lg1.lo) / 2;
+      t1h.pos = Math.max(0, Math.min(100, ((price - lg1.lo) / (lg1.hi - lg1.lo || 1)) * 100));
       const p1 = profile(c1, lg1.start, price), p15 = profile(c15, lg15.start, price);
       p1.swingHi = lg1.hi; p1.swingLo = lg1.lo; p1.dir = lg1.dir;
       p15.swingHi = lg15.hi; p15.swingLo = lg15.lo; p15.dir = lg15.dir;
@@ -177,6 +195,185 @@ module.exports = function (app, candles) {
       const above = zones.filter(z => z.lo > price).sort((a, b) => a.lo - b.lo).slice(0, 4);
       const below = zones.filter(z => z.hi < price).sort((a, b) => b.hi - a.hi).slice(0, 4);
 
+      // trade plan
+      const pos15 = tf("15M").pos, pos1 = tf("1H").pos;
+      let plan = { side: "wait", note: "HTF bias clear illa. Wait pannunga, setup force panna vendaam." };
+      if (htf !== "mixed") {
+        const sell = htf === "bear";
+        let z = inside && inside.strength >= 2 ? inside : (sell ? above : below).slice(0, 3).sort((a, b) => b.strength - a.strength)[0];
+        if (z) {
+          const buf = 0.5 * a15, entry = z.mid, sl = sell ? z.hi + buf : z.lo - buf, risk = Math.abs(entry - sl);
+          const tp = r => (sell ? entry - risk * r : entry + risk * r);
+          const dols = (sell ? ssl.filter(x => x.p < entry - 1.5 * risk) : bsl.filter(x => x.p > entry + 1.5 * risk)).slice(0, 2);
+          const inZ = price >= z.lo && price <= z.hi, beyond = sell ? price > sl : price < sl;
+          const s5 = swings(c5, 3), pl = s5.L[s5.L.length - 1], ph = s5.H[s5.H.length - 1];
+          let conf = false;
+          if (inZ) { if (sell && pl) conf = c5.slice(-8).some(c => c.c < pl.p); if (!sell && ph) conf = c5.slice(-8).some(c => c.c > ph.p); }
+          const goodLoc = sell ? pos15 >= 55 || pos1 >= 55 : pos15 <= 45 || pos1 <= 45;
+          plan = {
+            side: sell ? "sell" : "buy", zone: { lo: z.lo, hi: z.hi, tags: z.tags, strength: z.strength }, entry, sl, risk,
+            tps: [2, 3, 5].map(r => ({ rr: r, p: tp(r) })), dols: dols.map(x => ({ p: x.p, t: x.t, rr: Math.abs(x.p - entry) / risk })),
+            inZone: inZ, confirmed: conf, invalid: beyond, dist: Math.abs((sell ? z.lo : z.hi) - price),
+            status: beyond ? "Invalid (SL level thaandiduchu)" : conf ? "Confirmed (5M MSS). Risk plan padi execute" : inZ ? "Price zone kulla. Confirmation pending" : "Waiting. Price zone ku varanum",
+            note: goodLoc ? "Location sariyaa irukku (" + (sell ? "premium" : "discount") + ")." :
+              "HTF " + (sell ? "bearish" : "bullish") + " aana price ippo " + (sell ? "discount" : "premium") + " la irukku (15M " + Math.round(pos15) + "%). Ippo " + (sell ? "sell" : "buy") + " good setup illa. Zone varum varai wait pannunga."
+          };
+        } else plan.note = "Nearest observation zone kedaikkala. Wait pannunga.";
+      }
+
+      // scenarios
+      const loLocal = ssl.length ? ssl[0].p : p15.swingLo, hiLocal = bsl.length ? bsl[0].p : p15.swingHi;
+      const keyN = price < p15.val ? "15M VAL" : "15M POC", keyP = price < p15.val ? p15.val : p15.poc;
+      const ab = above[0], be = below[0];
+      const scen = {
+        bear: { zone: ab ? [ab.lo, ab.hi] : null, trigger: loLocal, dols: ssl.slice(0, 2).map(x => x.p) },
+        bull: { key: keyN, keyP, accept: price < p15.val ? p15.val : p15.vah, target: price < p15.val ? p15.poc : (ab ? ab.mid : hiLocal) }
+      };
+
+      const f2 = v => v.toFixed(dec);
+      // next expected move (scenario path)
+      let next;
+      if (plan.side !== "wait") {
+        const sellM = plan.side === "sell", z = plan.zone, e = plan.entry, rk = plan.risk;
+        const trig = sellM ? (ssl.length ? ssl[0].p : p15.swingLo) : (bsl.length ? bsl[0].p : p15.swingHi);
+        const sweepP = sellM ? z.hi + 0.25 * a15 : z.lo - 0.25 * a15;
+        const mssP = sellM ? Math.min(trig, z.lo - 0.8 * a15) : Math.max(trig, z.hi + 0.8 * a15);
+        const retP = sellM ? mssP + 0.45 * (z.lo - mssP) : mssP - 0.45 * (mssP - z.hi);
+        let d1 = plan.dols[0] ? plan.dols[0].p : (sellM ? e - rk * 3 : e + rk * 3);
+        d1 = sellM ? Math.min(d1, mssP - 0.5 * a15) : Math.max(d1, mssP + 0.5 * a15);
+        const d2 = plan.dols[1] && (sellM ? plan.dols[1].p < d1 : plan.dols[1].p > d1) ? plan.dols[1].p : (sellM ? d1 - 2 * rk : d1 + 2 * rk);
+        next = {
+          dir: plan.side, zone: [z.lo, z.hi], sl: plan.sl,
+          steps: [{ k: "cmp", t: "CMP", p: price }, { k: "sweep", t: sellM ? "BSL sweep" : "SSL sweep", p: sweepP }, { k: "mss", t: "MSS", p: mssP }, { k: "fvg", t: "FVG retest", p: retP }, { k: "dol1", t: "DOL 1", p: d1 }, { k: "dol2", t: "DOL 2", p: d2 }],
+          headline: (sellM ? "Bearish" : "Bullish") + " scenario: price " + f2(z.lo) + " - " + f2(z.hi) + " zone (" + (sellM ? "premium" : "discount") + ") nokki " + (plan.inZone ? "ippove irukku" : "pogum") + ", " + (sellM ? "BSL" : "SSL") + " sweep panni reject aagum. Apram MSS (" + f2(mssP) + (sellM ? " keezha" : " mela") + " close) + FVG retest confirm aana " + f2(d1) + " (DOL 1), then " + f2(d2) + " (DOL 2) nokki move aagum. Confirmation illama entry vendaam."
+        };
+      } else {
+        const upL = bsl[0] ? bsl[0].p : p15.swingHi, dnL = ssl[0] ? ssl[0].p : p15.swingLo;
+        next = {
+          dir: "range", zone: null, sl: null,
+          steps: [{ k: "cmp", t: "CMP", p: price }, { k: "sweep", t: "BSL sweep", p: upL }, { k: "mss", t: "SSL sweep", p: dnL }],
+          headline: "Clear HTF direction illa. Next move: nearest liquidity (BSL " + f2(upL) + " / SSL " + f2(dnL) + ") sweep aagum. Endha pakkam sweep aagi reject aagudho, antha opposite pakkam trade paarunga."
+        };
+      }
+
+      // what happened (15M profile)
+      const tot = p15.upS + p15.dnS || 1, upP = (p15.upS / tot) * 100;
+      const what = [
+        "Market POC (" + f2(p15.poc) + ") kitta athiga activity irundhadhu (accumulation area).",
+        price < p15.val ? "Price 15M VAL (" + f2(p15.val) + ") keezha break aachu." : price > p15.vah ? "Price 15M VAH (" + f2(p15.vah) + ") mela irukku." : "Price 15M value area (" + f2(p15.val) + " - " + f2(p15.vah) + ") kulla irukku."
+      ];
+      if (p15.lvn) what.push("LVN " + f2(p15.lvn.lo) + " - " + f2(p15.lvn.hi) + " la profile volume romba kammi. Price antha idathula veegama pogalam.");
+      what.push(Math.abs(upP - 50) > 12 ? "Up/Down imbalance irukku (" + Math.round(upP) + "% / " + Math.round(100 - upP) + "%)." : "Up/Down imbalance modest (" + Math.round(upP) + "% / " + Math.round(100 - upP) + "%). Idhu mattum vechu direction confirm panna mudiyaadhu.");
+
+      // checklist + conclusion
+      const sideTxt = plan.side === "wait" ? "-" : plan.side;
+      const locOK = plan.side === "wait" ? null : (plan.side === "sell" ? pos15 >= 55 || pos1 >= 55 : pos15 <= 45 || pos1 <= 45);
+      const checklist = [
+        { k: "HTF directional bias (Daily / 4H / 1H)", v: htf === "mixed" ? "Mixed" : "Established " + lab[htf], c: htf === "mixed" ? "y" : htf === "bear" ? "r" : "g" },
+        { k: "1H market structure", v: lab[tf("1H").bias], c: tf("1H").bias === "bear" ? "r" : tf("1H").bias === "bull" ? "g" : "y" },
+        { k: "15M volume profile", v: price < p15.val ? "Breakdown below VAL" : price > p15.vah ? "Above VAH" : "Inside value area", c: price < p15.val ? "r" : price > p15.vah ? "g" : "y" },
+        { k: "Premium / Discount location for HTF " + sideTxt + " model", v: locOK === null ? "n/a" : locOK ? "Aligned" : "Not aligned", c: locOK === null ? "n" : locOK ? "g" : "r" },
+        { k: "5M execution confirmation (MSS)", v: plan.side === "wait" ? "n/a" : plan.confirmed ? "Confirmed" : "Pending", c: plan.confirmed ? "g" : "y" }
+      ];
+      let conclusion;
+      if (plan.side === "wait") conclusion = "Clear HTF direction illa. Trade edukka vendaam, structure clear aagura varai wait pannunga.";
+      else conclusion = "HTF " + (plan.side === "sell" ? "bearish" : "bullish") + ". " + plan.note + " Observation zone " + f2(plan.zone.lo) + " - " + f2(plan.zone.hi) + ". " +
+        (plan.confirmed ? "5M MSS confirm aachu." : "Execution ku 5M MSS + FVG retest confirmation venum.") + " SL " + f2(plan.sl) + ", DOL " + (plan.dols[0] ? f2(plan.dols[0].p) : "TP levels") + ".";
+
+      res.json({
+        symbol, price, dec, feedPrice, offset, look, time: lastC.t.replace(" ", "T") + "Z", tfs, narrative, htf, p1, p15, what,
+        pd: { h1: { hi: lg1.hi, lo: lg1.lo, eq: (lg1.hi + lg1.lo) / 2, pos: pos1 }, m15: { hi: lg15.hi, lo: lg15.lo, eq: (lg15.hi + lg15.lo) / 2, pos: pos15 } },
+        zones: { above, below, inside }, liq: { bsl, ssl }, plan, scen, next, checklist, conclusion
+      });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  app.get("/report", (_, res) => res.type("html").send(PAGE));
+};
+
+const PAGE = String.raw`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Market Intelligence Report</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#0b0e13;--cd:#141922;--bd:#232b38;--tx:#e6e9ee;--mu:#8a94a6;--g:#2fd17c;--r:#ff5d5d;--y:#e0a030;--b:#4a9eff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+main{max-width:640px;margin:0 auto;padding:12px}
+h1{font:700 24px/1.2 Georgia,serif;margin:6px 0 2px}h2{font:700 19px/1.3 Georgia,serif;margin:0 0 10px}
+.cd{background:var(--cd);border:1px solid var(--bd);border-radius:12px;padding:14px;margin-bottom:12px}
+.mu{color:var(--mu)}.sm{font-size:12px}
+.row{display:flex;gap:8px;margin:8px 0}select,button,input[type=number]{padding:10px;border-radius:9px;border:1px solid var(--bd);background:var(--cd);color:var(--tx);font-size:15px}select,input[type=number]{flex:1;min-width:0}
+button.go{background:var(--b);color:#06101c;border:0;font-weight:700}
+.chip{display:inline-block;padding:2px 10px;border-radius:12px;font-size:12px;font-weight:700}
+.chip.g{background:rgba(47,209,124,.18);color:var(--g)}.chip.r{background:rgba(255,93,93,.18);color:var(--r)}.chip.y{background:rgba(224,160,48,.2);color:var(--y)}.chip.n{background:#232b38;color:var(--mu)}.chip.b{background:rgba(74,158,255,.2);color:var(--b)}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:7px 4px;border-bottom:1px solid var(--bd);text-align:left;vertical-align:top}th{color:var(--mu);font-weight:500;font-size:12px}
+td.n{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.zg{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:8px}.zg div{background:#0f131a;border:1px solid var(--bd);border-radius:8px;padding:6px}
+.big{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums}
+.pd2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.pdx{text-align:center}.pdb{position:relative;height:170px;margin:6px 0;border:1px solid var(--bd);border-radius:6px;overflow:hidden}
+.pdb .p{height:50%;background:rgba(255,93,93,.22);color:var(--r);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px}
+.pdb .d{height:50%;background:rgba(47,209,124,.22);color:var(--g);display:flex;align-items:center;justify-content:center;font-weight:700;font-size:13px}
+.pdb .e{position:absolute;left:0;right:0;top:50%;border-top:2px dashed var(--y);font-size:11px;color:var(--y);text-align:right;padding-right:4px}
+.pdb .c{position:absolute;left:12%;right:12%;transform:translateY(50%);background:var(--b);color:#fff;border-radius:6px;font-weight:700;font-size:13px;padding:2px 0}
+.qs{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;margin:8px 0}.qs div{padding:8px 4px;border-radius:8px;background:#0f131a;border:1px solid var(--bd);text-align:center;font-size:12px}
+.qs div.on{border-color:var(--y);background:rgba(224,160,48,.15)}
+.zb{border-radius:8px;padding:10px 12px;margin:6px 0}.zb b{font-size:20px;display:block}.zb.r{background:rgba(255,93,93,.18);color:var(--r)}.zb.y{background:rgba(224,160,48,.2);color:var(--y)}.zb.g{background:rgba(47,209,124,.18);color:var(--g)}.zb span{color:var(--tx);font-size:13px}
+.cmp{border-top:2px dashed var(--b);color:var(--b);text-align:right;font-weight:700;margin:8px 0;padding-top:2px}
+.sc{display:grid;grid-template-columns:1fr 1fr;gap:10px}.sc div.c{background:#0f131a;border:1px solid var(--bd);border-radius:10px;padding:8px}
+ul{margin:6px 0;padding-left:18px;font-size:14px}.err{color:var(--r)}
+</style></head><body><main>
+<h1 id="ttl">Market Intelligence Report</h1>
+<div class="row"><select id="sym"><option>XAU/USD</option><option>EUR/USD</option><option>GBP/USD</option><option>USD/JPY</option><option>AUD/USD</option></select><button class="go" id="go">Report create pannu</button></div>
+<div class="row"><input id="cmp" type="number" inputmode="decimal" step="any" placeholder="Unga chart price (optional)"><select id="look"><option value="500">FRVP: periya swing</option><option value="300">FRVP: medium</option><option value="150">FRVP: short</option></select></div>
+<div class="row"><input id="shi" type="number" inputmode="decimal" step="any" placeholder="1H swing high (optional)"><input id="slo" type="number" inputmode="decimal" step="any" placeholder="1H swing low (optional)"></div>
+<label class="sm mu"><input type="checkbox" id="ar"> Auto refresh (2 nimisham)</label>
+<div id="msg" class="mu sm"></div><div id="out"></div>
+<p class="sm mu">Education / observation mattum. Profit guarantee illa. Volume profile = price-time (TPO) estimate, forex ku real volume illa. Demo account la test pannunga. <a href="/" style="color:var(--b)">Home</a></p>
+</main><script>
+(function(){
+var $=function(i){return document.getElementById(i)},D=null,dec=2,tmr=null;
+function f(x){return x==null||isNaN(x)?"-":Number(x).toLocaleString("en-US",{minimumFractionDigits:dec,maximumFractionDigits:dec})}
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]})}
+function chip(t,c){return '<span class="chip '+c+'">'+esc(t)+'</span>'}
+var BC={bull:["Bullish","g"],bear:["Bearish","r"],range:["Range","y"],na:["No data","n"]};
+function zig(z,c){if(!z||z.length<2)return "";var w=110,h=44,p=z.map(function(v,i){return (4+i*(w-8)/(z.length-1)).toFixed(1)+","+(h-4-v*(h-8)).toFixed(1)}).join(" ");return '<svg viewBox="0 0 '+w+' '+h+'" width="100%" height="44"><polyline points="'+p+'" fill="none" stroke="'+c+'" stroke-width="2.5" stroke-linejoin="round"/></svg>'}
+function labels(ls,Y){ls.forEach(function(l){l.y=Y(l.p);l.ly=l.y});ls.sort(function(a,b){return a.y-b.y});for(var i=1;i<ls.length;i++)if(ls[i].ly-ls[i-1].ly<14)ls[i].ly=ls[i-1].ly+14;return ls}
+function prof(p,price,lvn){
+ var W=360,H=290,top=12,ph=H-24,xL=6,mw=170,xR=xL+mw+12,rg=p.hi-p.lo||1,i,mx=0;
+ function Y(v){return top+(p.hi-v)/rg*ph}
+ for(i=0;i<p.nb;i++)mx=Math.max(mx,p.up[i]+p.dn[i]);mx=mx||1;
+ var s='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img"><title>Volume profile</title>',bh=ph/p.nb;
+ for(i=0;i<p.nb;i++){var y=Y(p.lo+(i+1)*p.step),u=p.up[i]/mx*mw,d=p.dn[i]/mx*mw;s+='<rect x="'+xL+'" y="'+y.toFixed(1)+'" width="'+u.toFixed(1)+'" height="'+Math.max(1,bh-1).toFixed(1)+'" fill="#26c6da" opacity=".85"/><rect x="'+(xL+u).toFixed(1)+'" y="'+y.toFixed(1)+'" width="'+d.toFixed(1)+'" height="'+Math.max(1,bh-1).toFixed(1)+'" fill="#f06292" opacity=".85"/>'}
+ if(lvn&&p.lvn){var ly=Y(p.lvn.hi);s+='<rect x="'+xL+'" y="'+ly.toFixed(1)+'" width="'+(mw+6)+'" height="'+Math.max(4,Y(p.lvn.lo)-ly).toFixed(1)+'" fill="#e0a030" opacity=".3"/><text x="'+(xL+mw/2)+'" y="'+(ly+14).toFixed(1)+'" text-anchor="middle" font-size="12" fill="#e0a030">LVN region</text>'}
+ if(p.path&&p.path.length>1){var x0=xL+mw*0.35,x1=xR-6,pp=p.path.map(function(v,i){return (x0+i*(x1-x0)/(p.path.length-1)).toFixed(1)+","+Y(v).toFixed(1)}).join(" ");s+='<polyline points="'+pp+'" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>'}
+ var L=labels([{p:p.swingHi,t:"Swing high",c:"#e6e9ee"},{p:p.vah,t:"VAH",c:"#2fd17c"},{p:p.poc,t:"POC",c:"#e0a030"},{p:p.val,t:"VAL",c:"#ff5d5d"},{p:price,t:"CMP",c:"#4a9eff"},{p:p.swingLo,t:"Swing low",c:"#e6e9ee"}],Y);
+ L.forEach(function(l){s+='<line x1="'+xL+'" x2="'+(xR-4)+'" y1="'+l.y.toFixed(1)+'" y2="'+l.y.toFixed(1)+'" stroke="'+l.c+'" stroke-width="1.4"'+(l.t==="CMP"?' stroke-dasharray="4 3"':'')+'/><text x="'+xR+'" y="'+(l.ly+4).toFixed(1)+'" font-size="12" font-weight="700" fill="'+l.c+'">'+l.t+' '+f(l.p)+'</text>'});
+ return s+'</svg>'}
+function pdBox(t,r){var cls=r.pos>=75?"Deep premium":r.pos>=55?"Premium":r.pos<=25?"Deep discount":r.pos<=45?"Discount":"Near EQ",pp=Math.max(2,Math.min(98,r.pos));
+ return '<div class="pdx"><div class="sm mu">'+t+' dealing range</div><div class="big" style="font-size:16px">'+f(r.hi)+'</div><div class="pdb"><div class="p">PREMIUM</div><div class="d">DISCOUNT</div><div class="e">EQ '+f(r.eq)+'</div><div class="c" style="bottom:'+pp+'%">'+f(D.price)+'</div></div><div class="big" style="font-size:16px">'+f(r.lo)+'</div><div class="sm '+(r.pos<=45?"":"")+'">'+chip(cls,r.pos<=45?"g":r.pos>=55?"r":"y")+' <span class="mu">'+r.pos.toFixed(1)+'% of range</span></div></div>'}
+function ny(){var h=0,m=0;new Intl.DateTimeFormat("en-US",{timeZone:"America/New_York",hour:"numeric",minute:"numeric",hour12:false}).formatToParts(new Date()).forEach(function(x){if(x.type==="hour")h=+x.value%24;if(x.type==="minute")m=+x.value});return {h:h,m:m}}
+function qinfo(){var t=ny(),h=t.h,q=h>=18?1:h<6?2:h<12?3:4,nm=["","Accumulation (Asia)","Manipulation (London)","Distribution (New York AM)","Continuation (New York PM)"][q],kz="",z=[[2,5,"London"],[7,10,"New York"],[10,12,"London close"],[20,24,"Asia"]];z.forEach(function(k){if(h>=k[0]&&h<k[1])kz=k[2]});return {q:q,nm:nm,kz:kz,h:h,m:t.m}}
+function map(P){
+ var it=[],price=D.price;
+ D.liq.bsl.forEach(function(x){it.push({p:x.p,t:"BSL",c:"#e08a1e"})});D.liq.ssl.forEach(function(x){it.push({p:x.p,t:"SSL",c:"#c9b400"})});
+ it.push({p:D.p15.vah,t:"VAH",c:"#8a94a6"},{p:D.p15.poc,t:"POC",c:"#e0a030"},{p:D.p15.val,t:"VAL",c:"#8a94a6"},{p:price,t:"CMP",c:"#4a9eff",b:1});
+ if(P.side!=="wait"){it.push({p:P.entry,t:"Entry",c:"#4a9eff"},{p:P.sl,t:"SL",c:"#ff5d5d"});P.tps.forEach(function(x,i){it.push({p:x.p,t:"TP"+(i+1),c:"#2fd17c"})})}
+ var all=it.map(function(o){return o.p});if(P.zone)all.push(P.zone.lo,P.zone.hi);
+ var mx=Math.max.apply(null,all),mn=Math.min.apply(null,all),pd=(mx-mn)*.05||1;mx+=pd;mn-=pd;
+ function Y(v){return 14+(mx-v)/(mx-mn)*400}
+ var ls=labels(it,Y),h=Math.max(430,ls[ls.length-1].ly+16),s='<svg viewBox="0 0 360 '+h+'" width="100%" role="img"><title>Liquidity map</title>';
+ if(P.zone)s+='<rect x="8" y="'+Y(P.zone.hi).toFixed(1)+'" width="236" height="'+Math.max(3,Y(P.zone.lo)-Y(P.zone.hi)).toFixed(1)+'" fill="'+(P.side==="sell"?"#ff5d5d":"#2fd17c")+'" opacity=".25"/><text x="12" y="'+(Y(P.zone.hi)+13).toFixed(1)+'" font-size="12" fill="#e6e9ee">Observation zone</text>';
+ ls.forEach(function(o){s+='<line x1="8" x2="244" y1="'+o.y.toFixed(1)+'" y2="'+o.y.toFixed(1)+'" stroke="'+o.c+'" stroke-width="'+(o.b?2:1.2)+'"'+(o.b?'':' stroke-dasharray="5 3"')+'/><text x="250" y="'+(o.ly+4).toFixed(1)+'" font-size="12" fill="'+o.c+'" font-weight="700">'+o.t+' '+f(o.p)+'</text>'});
+ return s+'</svg>'}
+function scen(c,pts,a,b,cl){return '<svg viewBox="0 0 170 120" width="100%"><polyline points="'+pts+'" fill="none" stroke="'+cl+'" stroke-width="2.5" stroke-dasharray="5 3" stroke-linejoin="round"/><text x="4" y="12" font-size="11" fill="'+cl+'">'+a+'</text><text x="4" y="116" font-size="11" fill="'+cl+'">'+b+'</text></svg>'}
+function nextChart(N){
+ var st=N.steps,col=N.dir==="sell"?"#ff5d5d":N.dir==="buy"?"#2fd17c":"#e0a030",W=360,H=340,L0=8,R0=296,k;
+ var all=st.map(function(x){return x.p});if(N.zone)all.push(N.zone[0],N.zone[1]);if(N.sl)all.push(N.sl);
+ var mx=Math.max.apply(null,all),mn=Math.min.apply(null,all),pd=(mx-mn)*.1||1;mx+=pd;mn-=pd;
+ function Y(v){return 14+(mx-v)/(mx-mn)*(H-34)}
+ function get(q){return st.filter(function(x){return x.k===q})[0]}
+ var s='<svg viewBox="0 0 '+W+' '+H+'" width="100%" role="img"><title>Entry structure with CMP</title>';
+ for(k=0;k<=5;k++){var v=mn+(mx-mn)*k/5,yy=Y(v);s+='<line x1="'+L0+'" x2="'+R0+'" y1="'+yy.toFixed(1)+'" y2="'+yy.toFixed(1)+'" stroke="#232b38"/><text x="'+(R0+4)+'" y="'+(yy+4).toFixed(1)+'" font-size="11" fill="#8a94a6">'+f(v)+'</text>'}
+ if(N.zone
       // trade plan
       const pos15 = tf("15M").pos, pos1 = tf("1H").pos;
       let plan = { side: "wait", note: "HTF bias clear illa. Wait pannunga, setup force panna vendaam." };
